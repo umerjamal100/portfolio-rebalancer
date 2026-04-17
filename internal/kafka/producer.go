@@ -1,93 +1,86 @@
+// Package kafka hosts the rebalance pipeline: a Publisher used by handlers
+// to enqueue jobs, and a Consumer that processes them with retries and a
+// dead-letter topic fallback.
 package kafka
 
 import (
 	"context"
 	"fmt"
 	"log"
-	"os"
 	"time"
 
 	"github.com/segmentio/kafka-go"
 )
 
-var writer *kafka.Writer
-
-// InitKafka initializes kafka connection
-func InitKafka() error {
-	kafkaBroker := os.Getenv("KAFKA_BROKER")
-	topic := os.Getenv("KAFKA_TOPIC")
-
-	if kafkaBroker == "" || topic == "" {
-		return nil // skip if env not set
-	}
-
-	writer = &kafka.Writer{
-		Addr:     kafka.TCP(kafkaBroker),
-		Topic:    topic,
-		Balancer: &kafka.LeastBytes{},
-	}
-
-	// Retry logic to check Kafka availability
-	for i := 0; i < 10; i++ {
-		err := writer.WriteMessages(context.Background(), kafka.Message{
-			Value: []byte("ping"),
-		})
-		if err == nil {
-			log.Println("Kafka is ready")
-			return nil
-		}
-		log.Println("Waiting for Kafka to be ready...")
-		time.Sleep(2 * time.Second)
-	}
-
-	return nil
+// Publisher is the small surface the API handlers depend on. It mirrors the
+// minimum subset of a Kafka writer needed to enqueue a rebalance job.
+type Publisher interface {
+	Publish(ctx context.Context, key string, payload []byte) error
+	Close() error
 }
 
-func PublishMessage(ctx context.Context, payload []byte) error {
-	if writer == nil {
-		log.Println("Kafka writer is nil; skipping message publish")
-		return fmt.Errorf("kafka writer not initialized")
-	}
+// KafkaPublisher is the kafka-go backed Publisher.
+type KafkaPublisher struct {
+	writer *kafka.Writer
+}
 
-	msg := kafka.Message{
+// NewPublisher wires up a writer that waits for all in-sync replicas and
+// partitions by key hash so messages for the same user land on the same
+// partition, preserving per-user ordering.
+func NewPublisher(broker, topic string) *KafkaPublisher {
+	return &KafkaPublisher{
+		writer: &kafka.Writer{
+			Addr:         kafka.TCP(broker),
+			Topic:        topic,
+			Balancer:     &kafka.Hash{},
+			RequiredAcks: kafka.RequireAll,
+			Async:        false,
+			BatchTimeout: 50 * time.Millisecond,
+		},
+	}
+}
+
+// Publish writes a single message. Key hashing keeps per-user ordering.
+func (p *KafkaPublisher) Publish(ctx context.Context, key string, payload []byte) error {
+	if p == nil || p.writer == nil {
+		return fmt.Errorf("kafka publisher not initialized")
+	}
+	return p.writer.WriteMessages(ctx, kafka.Message{
+		Key:   []byte(key),
 		Value: payload,
-	}
-
-	return writer.WriteMessages(ctx, msg)
+		Time:  time.Now(),
+	})
 }
 
-func ConsumeMessage(ctx context.Context, handler func(kafka.Message)) error {
-	kafkaBroker := os.Getenv("KAFKA_BROKER")
-	topic := os.Getenv("KAFKA_TOPIC")
-
-	if kafkaBroker == "" || topic == "" {
-		log.Println("Kafka consumer config not set; skipping consumer start.")
+// Close flushes and shuts down the underlying writer.
+func (p *KafkaPublisher) Close() error {
+	if p == nil || p.writer == nil {
 		return nil
 	}
+	return p.writer.Close()
+}
 
-	reader := kafka.NewReader(kafka.ReaderConfig{
-		Brokers:   []string{kafkaBroker},
-		Topic:     topic,
-		Partition: 0,
-		MinBytes:  10e3, // 10KB
-		MaxBytes:  10e6, // 10MB
-	})
-
-	reader.SetOffset(kafka.FirstOffset)
-
-	go func() {
-		defer reader.Close()
-		for {
-			msg, err := reader.ReadMessage(ctx)
-			if err != nil {
-				log.Printf("Kafka read error: %v\n", err)
-				continue
-			}
-
-			handler(msg)
+// WaitForBroker blocks until the broker is reachable or ctx is cancelled.
+// Unlike the previous implementation this does not write a marker message to
+// the real topic, so no "ping" pollution ends up in rebalance.
+func WaitForBroker(ctx context.Context, broker string) error {
+	deadline := time.Now().Add(60 * time.Second)
+	for {
+		dialer := &kafka.Dialer{Timeout: 3 * time.Second, DualStack: true}
+		conn, err := dialer.DialContext(ctx, "tcp", broker)
+		if err == nil {
+			_ = conn.Close()
+			log.Println("Kafka broker is reachable")
+			return nil
 		}
-	}()
-
-	log.Println("Kafka consumer started")
-	return nil
+		if time.Now().After(deadline) {
+			return fmt.Errorf("kafka unreachable at %s: %w", broker, err)
+		}
+		log.Printf("Waiting for Kafka broker (%s): %v", broker, err)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
