@@ -84,3 +84,45 @@ func WaitForBroker(ctx context.Context, broker string) error {
 		}
 	}
 }
+
+// EnsureTopics creates the given topics on the broker if they don't exist.
+// Relying on broker-side auto-create is racy with producers: the first
+// write returns "Unknown Topic Or Partition" because the producer fetches
+// metadata before the broker creates the topic. Doing it explicitly on
+// startup makes DLQ delivery reliable from the very first failed message.
+func EnsureTopics(ctx context.Context, broker string, topics ...string) error {
+	dialer := &kafka.Dialer{Timeout: 5 * time.Second, DualStack: true}
+	conn, err := dialer.DialContext(ctx, "tcp", broker)
+	if err != nil {
+		return fmt.Errorf("dial broker: %w", err)
+	}
+	defer conn.Close()
+
+	controller, err := conn.Controller()
+	if err != nil {
+		return fmt.Errorf("find controller: %w", err)
+	}
+	ctrlAddr := fmt.Sprintf("%s:%d", controller.Host, controller.Port)
+	ctrlConn, err := dialer.DialContext(ctx, "tcp", ctrlAddr)
+	if err != nil {
+		return fmt.Errorf("dial controller: %w", err)
+	}
+	defer ctrlConn.Close()
+
+	configs := make([]kafka.TopicConfig, 0, len(topics))
+	for _, t := range topics {
+		if t == "" {
+			continue
+		}
+		configs = append(configs, kafka.TopicConfig{
+			Topic:             t,
+			NumPartitions:     1,
+			ReplicationFactor: 1,
+		})
+	}
+	if err := ctrlConn.CreateTopics(configs...); err != nil {
+		return fmt.Errorf("create topics: %w", err)
+	}
+	log.Printf("Ensured Kafka topics: %v", topics)
+	return nil
+}

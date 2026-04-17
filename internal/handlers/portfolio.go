@@ -5,6 +5,8 @@ package handlers
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,6 +61,10 @@ func (s *Server) handlePortfolio(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// createPortfolio is upsert-safe: a re-POST for an existing user preserves
+// the stored OriginalAllocation (the immutable target) and only updates the
+// current Allocation + UpdatedAt. This prevents clients from silently
+// redefining their rebalance target by re-sending the request.
 func (s *Server) createPortfolio(w http.ResponseWriter, r *http.Request) {
 	var p models.Portfolio
 	if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
@@ -70,13 +76,22 @@ func (s *Server) createPortfolio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Capture the user's declared allocation as the immutable target so
-	// subsequent /rebalance calls always pull back toward it.
-	if len(p.OriginalAllocation) == 0 {
-		p.OriginalAllocation = cloneAllocation(p.Allocation)
+	existing, err := s.Store.GetPortfolio(r.Context(), p.UserID)
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		log.Printf("lookup portfolio failed: %v", err)
+		writeError(w, http.StatusInternalServerError, "failed to check existing portfolio")
+		return
 	}
+
 	now := s.Now()
-	if p.CreatedAt.IsZero() {
+	status := http.StatusCreated
+	if existing != nil {
+		// Preserve immutable target and created_at across updates.
+		p.OriginalAllocation = existing.OriginalAllocation
+		p.CreatedAt = existing.CreatedAt
+		status = http.StatusOK
+	} else {
+		p.OriginalAllocation = cloneAllocation(p.Allocation)
 		p.CreatedAt = now
 	}
 	p.UpdatedAt = now
@@ -86,7 +101,7 @@ func (s *Server) createPortfolio(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to save portfolio")
 		return
 	}
-	writeJSON(w, http.StatusCreated, p)
+	writeJSON(w, status, p)
 }
 
 func (s *Server) getPortfolio(w http.ResponseWriter, r *http.Request) {
@@ -127,17 +142,20 @@ func (s *Server) handleRebalance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Cheap monotonic ID - unique enough for idempotent doc IDs without
-	// pulling in a uuid dependency.
-	requestID := fmt.Sprintf("%s-%d", req.UserID, s.Now().UnixNano())
+	requestID, err := newRequestID()
+	if err != nil {
+		log.Printf("generate request id: %v", err)
+		writeError(w, http.StatusInternalServerError, "failed to generate request id")
+		return
+	}
 	envelope := models.RebalanceRequest{
 		RequestID:     requestID,
 		UserID:        req.UserID,
 		NewAllocation: req.NewAllocation,
 		EnqueuedAt:    s.Now(),
 	}
-	payload, err := json.Marshal(envelope)
-	if err != nil {
+	payload, marshalErr := json.Marshal(envelope)
+	if marshalErr != nil {
 		writeError(w, http.StatusInternalServerError, "failed to encode request")
 		return
 	}
@@ -174,4 +192,14 @@ func cloneAllocation(a map[string]float64) map[string]float64 {
 		out[k] = v
 	}
 	return out
+}
+
+// newRequestID returns a 128-bit random hex string. crypto/rand gives us
+// collision resistance without a uuid dependency.
+func newRequestID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
 }

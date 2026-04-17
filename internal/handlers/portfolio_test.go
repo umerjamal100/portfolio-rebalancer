@@ -105,6 +105,41 @@ func TestCreatePortfolio_HappyPath(t *testing.T) {
 	}
 }
 
+func TestCreatePortfolio_RePostPreservesOriginal(t *testing.T) {
+	// Regression test: re-POSTing must NOT silently reset OriginalAllocation.
+	store := newFakeStore()
+	srv := newTestServer(store, &fakePublisher{})
+
+	first := httptest.NewRequest(http.MethodPost, "/portfolio",
+		strings.NewReader(`{"user_id":"1","allocation":{"stocks":60,"bonds":30,"gold":10}}`))
+	srv.handlePortfolio(httptest.NewRecorder(), first)
+
+	// Simulate a subsequent /rebalance run: the current allocation has drifted.
+	stored := store.portfolios["1"]
+	stored.Allocation = map[string]float64{"stocks": 70, "bonds": 20, "gold": 10}
+	store.portfolios["1"] = stored
+
+	// User re-POSTs without original_allocation. This must not clobber the target.
+	second := httptest.NewRequest(http.MethodPost, "/portfolio",
+		strings.NewReader(`{"user_id":"1","allocation":{"stocks":50,"bonds":30,"gold":20}}`))
+	rr := httptest.NewRecorder()
+	srv.handlePortfolio(rr, second)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("expected 200 on update, got %d: %s", rr.Code, rr.Body.String())
+	}
+	after := store.portfolios["1"]
+	if after.OriginalAllocation["stocks"] != 60 || after.OriginalAllocation["bonds"] != 30 || after.OriginalAllocation["gold"] != 10 {
+		t.Errorf("OriginalAllocation was reset; got %+v", after.OriginalAllocation)
+	}
+	if after.Allocation["stocks"] != 50 {
+		t.Errorf("current Allocation was not updated; got %+v", after.Allocation)
+	}
+	if !after.CreatedAt.Equal(stored.CreatedAt) {
+		t.Errorf("CreatedAt should be preserved across updates")
+	}
+}
+
 func TestCreatePortfolio_BadJSON(t *testing.T) {
 	srv := newTestServer(newFakeStore(), &fakePublisher{})
 	req := httptest.NewRequest(http.MethodPost, "/portfolio", strings.NewReader("not-json"))
@@ -212,6 +247,10 @@ func TestRebalance_Publishes202(t *testing.T) {
 	}
 	if envelope.UserID != "1" || envelope.RequestID == "" {
 		t.Errorf("bad envelope: %+v", envelope)
+	}
+	if len(envelope.RequestID) != 32 {
+		// 16 random bytes, hex-encoded.
+		t.Errorf("request id should be 32 hex chars, got %q", envelope.RequestID)
 	}
 	if envelope.NewAllocation["stocks"] != 70 {
 		t.Errorf("allocation not forwarded: %+v", envelope.NewAllocation)

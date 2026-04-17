@@ -15,6 +15,21 @@ import (
 	"github.com/segmentio/kafka-go"
 )
 
+// ErrPermanent is a sentinel marker wrapped by errors that are guaranteed to
+// fail the same way on retry (bad JSON, missing user, unknown user). The
+// consumer checks for it with errors.Is and routes the message straight to
+// the DLQ without burning its retry budget.
+var ErrPermanent = errors.New("permanent error")
+
+// permanent wraps an error so it's recognised as non-retryable by the
+// consumer retry loop.
+func permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %s", ErrPermanent, err.Error())
+}
+
 // Consumer drains the rebalance topic and persists the resulting
 // transactions. It is designed to be run as a long-lived goroutine.
 type Consumer struct {
@@ -80,9 +95,13 @@ func (c *Consumer) Run(ctx context.Context) error {
 
 		if procErr := c.processWithRetry(ctx, msg); procErr != nil {
 			log.Printf("giving up on message offset=%d key=%s: %v", msg.Offset, string(msg.Key), procErr)
-			if dlqErr := c.sendToDLQ(ctx, msg, procErr); dlqErr != nil {
-				log.Printf("DLQ publish failed: %v (will retry fetch cycle)", dlqErr)
-				continue
+			// Block until the DLQ publish succeeds (with its own backoff) so
+			// we never lose a poison message. Without this the offset would
+			// advance locally but be uncommitted, and the message would only
+			// reappear on consumer restart.
+			if err := c.sendToDLQWithRetry(ctx, msg, procErr); err != nil {
+				log.Printf("DLQ permanently unavailable, bailing out of run loop: %v", err)
+				return err
 			}
 		}
 
@@ -93,26 +112,33 @@ func (c *Consumer) Run(ctx context.Context) error {
 }
 
 // processWithRetry runs handleMessage with exponential backoff. Transient ES
-// blips or race-on-startup conditions will self-heal here; only permanent
-// errors reach the DLQ.
+// blips or race-on-startup conditions will self-heal here; permanent errors
+// (wrapped with ErrPermanent) short-circuit straight to the DLQ without
+// consuming the retry budget.
 func (c *Consumer) processWithRetry(ctx context.Context, msg kafka.Message) error {
 	var lastErr error
 	for attempt := 1; attempt <= c.maxRetry; attempt++ {
-		if err := c.handleMessage(ctx, msg); err != nil {
-			lastErr = err
-			log.Printf("rebalance attempt %d/%d failed (offset=%d): %v", attempt, c.maxRetry, msg.Offset, err)
-			if attempt == c.maxRetry {
-				break
-			}
-			backoff := c.baseDelay * (1 << (attempt - 1))
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(backoff):
-			}
-			continue
+		err := c.handleMessage(ctx, msg)
+		if err == nil {
+			return nil
 		}
-		return nil
+		lastErr = err
+
+		if errors.Is(err, ErrPermanent) {
+			log.Printf("permanent error on offset=%d, skipping retries: %v", msg.Offset, err)
+			return err
+		}
+
+		log.Printf("rebalance attempt %d/%d failed (offset=%d): %v", attempt, c.maxRetry, msg.Offset, err)
+		if attempt == c.maxRetry {
+			break
+		}
+		backoff := c.baseDelay * (1 << (attempt - 1))
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(backoff):
+		}
 	}
 	return lastErr
 }
@@ -128,14 +154,20 @@ func (c *Consumer) processWithRetry(ctx context.Context, msg kafka.Message) erro
 func (c *Consumer) handleMessage(ctx context.Context, msg kafka.Message) error {
 	var req models.RebalanceRequest
 	if err := json.Unmarshal(msg.Value, &req); err != nil {
-		return fmt.Errorf("decode request: %w (not retryable)", err)
+		return permanent(fmt.Errorf("decode request: %w", err))
 	}
 	if req.UserID == "" {
-		return fmt.Errorf("missing user_id in rebalance request")
+		return permanent(errors.New("missing user_id in rebalance request"))
+	}
+	if len(req.NewAllocation) == 0 {
+		return permanent(errors.New("missing new_allocation in rebalance request"))
 	}
 
 	portfolio, err := c.store.GetPortfolio(ctx, req.UserID)
 	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			return permanent(fmt.Errorf("user %s has no portfolio", req.UserID))
+		}
 		return fmt.Errorf("load portfolio: %w", err)
 	}
 
@@ -161,10 +193,11 @@ func (c *Consumer) handleMessage(ctx context.Context, msg kafka.Message) error {
 	return nil
 }
 
-// sendToDLQ forwards a permanently-failed message (plus the reason) so it can
-// be inspected offline, then lets us commit and move on instead of
-// head-of-line blocking the whole partition.
-func (c *Consumer) sendToDLQ(ctx context.Context, msg kafka.Message, cause error) error {
+// sendToDLQWithRetry forwards a permanently-failed message (plus the reason)
+// to the DLQ. It retries with exponential backoff because losing a poison
+// message would silently drop audit information. Returns an error only if
+// ctx is cancelled - otherwise it keeps trying.
+func (c *Consumer) sendToDLQWithRetry(ctx context.Context, msg kafka.Message, cause error) error {
 	envelope := map[string]any{
 		"original_value": json.RawMessage(msg.Value),
 		"original_key":   string(msg.Key),
@@ -173,7 +206,28 @@ func (c *Consumer) sendToDLQ(ctx context.Context, msg kafka.Message, cause error
 	}
 	payload, err := json.Marshal(envelope)
 	if err != nil {
-		return err
+		// Fall back to a minimal envelope rather than giving up.
+		payload = []byte(fmt.Sprintf(`{"error":%q}`, cause.Error()))
 	}
-	return c.dlq.WriteMessages(ctx, kafka.Message{Key: msg.Key, Value: payload})
+
+	delay := c.baseDelay
+	for {
+		writeErr := c.dlq.WriteMessages(ctx, kafka.Message{Key: msg.Key, Value: payload})
+		if writeErr == nil {
+			log.Printf("routed offset=%d key=%s to DLQ", msg.Offset, string(msg.Key))
+			return nil
+		}
+		if errors.Is(writeErr, context.Canceled) || errors.Is(writeErr, context.DeadlineExceeded) {
+			return writeErr
+		}
+		log.Printf("DLQ publish failed (will retry in %s): %v", delay, writeErr)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		if delay < 5*time.Second {
+			delay *= 2
+		}
+	}
 }

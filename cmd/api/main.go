@@ -39,6 +39,9 @@ func main() {
 	if err := kafkapkg.WaitForBroker(ctx, kafkaBroker); err != nil {
 		log.Fatalf("kafka init: %v", err)
 	}
+	if err := kafkapkg.EnsureTopics(ctx, kafkaBroker, kafkaTopic, dlqTopic); err != nil {
+		log.Fatalf("ensure topics: %v", err)
+	}
 	publisher := kafkapkg.NewPublisher(kafkaBroker, kafkaTopic)
 	defer publisher.Close()
 

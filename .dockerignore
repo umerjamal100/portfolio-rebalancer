@@ -1,0 +1,15 @@
+.git
+.gitignore
+.dockerignore
+*.md
+!README.md
+/vendor/
+/bin/
+coverage.*
+*.test
+*.out
+.vscode/
+.idea/
+.DS_Store
+package.json
+package-lock.json

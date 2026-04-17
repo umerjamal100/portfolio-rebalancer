@@ -1,0 +1,29 @@
+# Go binaries
+/portfolio-rebalancer
+*.exe
+*.test
+*.out
+coverage.*
+profile.*
+
+# Go tooling / vendoring
+/vendor/
+/bin/
+
+# Editor + OS junk
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Node lockfiles accidentally dropped into a Go project
+package.json
+package-lock.json
+yarn.lock
+
+# Local env overrides
+.env
+.env.*
+!.env.example
